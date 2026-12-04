@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import base64
 import importlib.util
+import os
 import threading
 import time
 
@@ -84,7 +85,6 @@ KPI_EMPHASIS = {"Sharpe Ratio", "Max. Drawdown"}
 ROLL_SERIES = {"gross": BT.ret_pf, "net": BT.ret_pf_net, "sp": BT.ret_bm,
                "6040": R["mixes"]["60/40"]}
 
-ROBOT = "/assets/robot.svg"
 GLOBE = "data:image/svg+xml;base64," + base64.b64encode(
     b'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" '
     b'stroke="#5E6B7D" stroke-width="1.6"><circle cx="12" cy="12" r="9"/>'
@@ -336,7 +336,7 @@ def download_url(kind: str, period: str = "all", mgmt: float | None = None,
                  perf: float | None = None, lang: str = "en") -> str:
     mgmt = PARAMS.mgmt_fee * 100 if mgmt is None else mgmt
     perf = PARAMS.perf_fee * 100 if perf is None else perf
-    return f"/download/{kind}?period={period}&mgmt={mgmt:g}&perf={perf:g}&lang={lang}"
+    return f"{PREFIX}download/{kind}?period={period}&mgmt={mgmt:g}&perf={perf:g}&lang={lang}"
 
 
 def lang_menu() -> html.Details:
@@ -369,7 +369,7 @@ def fee_slider(id_: str, lo: float, hi: float, step: float, value: float, unit: 
 def scale_hint(lang: str) -> html.Div:
     """Kurzer Hinweis zur Skala; blendet sich nach 5 Sekunden selbst aus (reines CSS)."""
     return html.Div([
-        html.Img(src=ROBOT, alt="", className="hint-bot"),
+        html.Img(src=app.get_asset_url("robot.svg"), alt="", className="hint-bot"),
         html.Div([html.Strong(t("hint_title", lang)),
                   html.Span(t("hint_body", lang))], className="hint-text"),
         html.Button("×", id="hint-close", n_clicks=0, className="hint-close",
@@ -461,8 +461,14 @@ def page(lang: str) -> list:
 
 # gzip für alle Antworten, wenn flask-compress installiert ist (Charts: ~80 % kleiner)
 COMPRESS = importlib.util.find_spec("flask_compress") is not None
+# Betrieb unter einem Unterpfad hinter einem Reverse Proxy (z. B. www.sintro.eu/spy3-app/):
+# SPY3_URL_PREFIX=/spy3-app/ setzen; der Proxy entfernt den Pfad vor der Weitergabe, die App
+# selbst lauscht also weiter unter "/". Ohne Variable läuft alles wie bisher unter "/".
+PREFIX = "/" + os.environ.get("SPY3_URL_PREFIX", "/").strip("/") + "/"
+PREFIX = "/" if PREFIX == "//" else PREFIX
 app = Dash(__name__, title="SPY3 Dashboard · SINTRO", external_stylesheets=[FONTS],
-           update_title=None, suppress_callback_exceptions=True, compress=COMPRESS)
+           update_title=None, suppress_callback_exceptions=True, compress=COMPRESS,
+           requests_pathname_prefix=PREFIX, routes_pathname_prefix="/")
 server = app.server
 
 app.layout = html.Div([

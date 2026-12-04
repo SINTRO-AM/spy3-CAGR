@@ -128,6 +128,15 @@ export never blocks the page. Keep `flask-compress` installed — it gzips the c
 Downloads are plain links (`/download/pdf|xlsx?period=…&mgmt=…&perf=…&lang=…`); finished
 files stay in memory, so a second click with the same settings is instant.
 
+**On www.sintro.eu.** The dashboard runs as a Docker container (`Dockerfile`) on the Hetzner
+server next to the website and is embedded at [www.sintro.eu/spy3](https://www.sintro.eu/spy3).
+Caddy serves it under `/spy3-app/` and strips that path before passing requests on, so the
+container gets `SPY3_URL_PREFIX=/spy3-app/` (every link on the page carries the path; the app
+itself still answers under `/`). The price cache lives on the volume `spy3-data`. Setup and
+auto-update (a push to `main` here is live within about 15 minutes) are in the website repo:
+`SINTRO-AM/website-co`, `deploy/spy3-dashboard.sh`. Without `SPY3_URL_PREFIX` everything runs
+under `/` as before.
+
 **About the data.** Prices are Yahoo Finance closes, adjusted for dividends and splits, cached
 in `data/prices.csv`. The history is frozen: updates only append completed trading days, so
 past numbers never shift. Use `--rebuild` if you really want to reload everything. Before
