@@ -19,7 +19,14 @@
       perf: sliderValue("perf-fee"),
       lang: (lang.trim().toLowerCase() || document.documentElement.lang || "en")
     });
-    return "/download/" + kind + "?" + q.toString();
+    return prefix() + "download/" + kind + "?" + q.toString();
+  }
+  // Unterpfad der App (z. B. "/spy3-app/" hinter dem Proxy), aus der Dash-Konfiguration der Seite
+  function prefix() {
+    try {
+      var cfg = JSON.parse(document.getElementById("_dash-config").textContent);
+      return cfg.requests_pathname_prefix || "/";
+    } catch (e) { return "/"; }
   }
   document.addEventListener("click", function (e) {
     var a = e.target.closest("a.dl-btn");
