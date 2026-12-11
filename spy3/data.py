@@ -29,6 +29,8 @@ TREASURY_FILE = Path(os.environ.get("SPY3_TREASURY_FILE", CACHE.parent / "luattr
 SHORT_TREASURY_FILE = Path(os.environ.get("SPY3_SHORT_TREASURY_FILE",
                                           CACHE.parent / "lt01truu.csv"))
 FRED_FILE = CACHE.parent / "fred_yields.csv"
+# Im Repo mitgelieferte T-Bill-Renditen für die Zeit vor SHY (FRED DTB3, gemeinfrei)
+TBILL_REFERENCE = Path(__file__).resolve().parent / "reference" / "tbill_dtb3.csv"
 FRED_SERIES = {"DGS1": 1.0, "DGS2": 2.0, "DGS3": 3.0}      # Constant-Maturity-Renditen, Jahre
 TBILL = "^IRX"
 COLUMNS = ["risk_on", "risk_off", "tbill_yield"]
@@ -283,8 +285,22 @@ def load_treasury_index(path: Path = TREASURY_FILE) -> pd.Series:
     return _rows_to_index(rows)
 
 
+def load_tbill_reference(path: Path = TBILL_REFERENCE) -> pd.Series:
+    """3-Monats-T-Bill-Rendite in % p.a. (FRED DTB3), 11/1999–12/2002, liegt im Repo.
+
+    Fallback für fehlende ^IRX-Daten: Lehnt Yahoo beim Neuaufbau des Kurs-Caches
+    (z. B. nach einem Server-Neustart) die T-Bill-Abfrage ab, hätte das Risk-Off-Bein
+    vor 07/2002 sonst 0 % Rendite und alle Kennzahlen ab 2000 wären zu niedrig.
+    """
+    if not Path(path).exists():
+        return pd.Series(dtype=float)
+    s = pd.read_csv(path, index_col=0, parse_dates=True).iloc[:, 0]
+    return pd.to_numeric(s, errors="coerce").dropna()
+
+
 def prepare_returns(px: pd.DataFrame, treasury: pd.Series | None = None,
-                    proxy: pd.Series | None = None) -> pd.DataFrame:
+                    proxy: pd.Series | None = None,
+                    tbill_reference: pd.Series | None = None) -> pd.DataFrame:
     """Tagesrenditen. Risk-Off: SHY, davor SHY-Proxy (1–3 J.), dann Treasury-Index
     (alle Laufzeiten), dann T-Bill, sonst 0 %.
 
@@ -292,6 +308,14 @@ def prepare_returns(px: pd.DataFrame, treasury: pd.Series | None = None,
     """
     r = px[["risk_on", "risk_off"]].pct_change()
     y = px.get("tbill_yield", pd.Series(float("nan"), index=px.index)).ffill()
+    # Lücken in ^IRX (bis hin zur ganz fehlenden Reihe) aus der Referenzdatei füllen,
+    # nur innerhalb ihres Zeitraums – nie über ihr Ende hinaus fortschreiben
+    if tbill_reference is None:
+        tbill_reference = load_tbill_reference()
+    if len(tbill_reference):
+        ref = tbill_reference.reindex(tbill_reference.index.union(px.index)).ffill()
+        ref[ref.index > tbill_reference.index.max()] = float("nan")
+        y = y.fillna(ref.reindex(px.index))
     tbill_ret = (1 + y.shift(1) / 100) ** (1 / 252) - 1
     if treasury is None:
         treasury = load_treasury_index()
