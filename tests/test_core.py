@@ -1,3 +1,4 @@
+import sys
 import numpy as np
 import pandas as pd
 import pytest
@@ -529,3 +530,34 @@ def test_tbill_reference_not_carried_beyond_its_end():
     # ab 02.01.2003 liegt der Vortag hinter dem Ende der Referenz.
     assert r.index[0] == pd.Timestamp("2002-12-30")
     assert r.risk_off_source.tolist() == ["none", "T-Bill", "T-Bill", "none", "none"]
+
+
+def test_download_retries_missing_ticker(monkeypatch):
+    """Liefert Yahoo im Sammelabruf kein SHY (HTTP 429), wird SHY einzeln nachgeladen."""
+    import types
+    from spy3 import data as dm
+    idx = pd.bdate_range("2024-01-01", periods=10)
+    calls = []
+
+    def fake_download(tk, **kw):
+        calls.append(tk)
+        if isinstance(tk, list):                       # Sammelabruf: SHY fehlt
+            cols = pd.MultiIndex.from_product([["Close"], ["SPY", "^IRX"]])
+            return pd.DataFrame(1.0, index=idx, columns=cols)
+        cols = pd.MultiIndex.from_product([["Close"], [tk]])
+        return pd.DataFrame(2.0, index=idx, columns=cols)
+
+    monkeypatch.setitem(sys.modules, "yfinance", types.SimpleNamespace(download=fake_download))
+    raw = dm._download(["SPY", "SHY", "^IRX"], start="2024-01-01", retry_wait=(0,))
+    assert set(raw.columns) == {"SPY", "SHY", "^IRX"}
+    assert (raw["SHY"] == 2.0).all() and calls == [["SPY", "SHY", "^IRX"], "SHY"]
+
+
+def test_coverage_problems_flags_missing_shy_and_tbill():
+    from spy3.data import coverage_problems
+    idx = pd.bdate_range("2002-01-01", "2003-12-31")
+    ok = pd.DataFrame({"risk_on": 100.0, "risk_off": np.where(idx >= "2002-07-30", 80.0, np.nan),
+                       "tbill_yield": 1.5}, index=idx)
+    assert coverage_problems(ok) == []
+    assert coverage_problems(ok.assign(risk_off=np.nan)) == ["risk_off"]
+    assert coverage_problems(ok.assign(tbill_yield=np.nan)) == ["tbill_yield"]

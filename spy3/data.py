@@ -36,15 +36,78 @@ TBILL = "^IRX"
 COLUMNS = ["risk_on", "risk_off", "tbill_yield"]
 
 
+RETRY_WAIT = (2, 4, 8)          # Sekunden zwischen Einzelversuchen; Summe < Heroku-Bootlimit
+
+
 def _download(tickers: list[str], start: str | None = None, end: str | None = None,
-              period: str | None = None) -> pd.DataFrame:
+              period: str | None = None, retry_wait=RETRY_WAIT) -> pd.DataFrame:
+    """Schlusskurse (adjustiert) von Yahoo. Liefert Yahoo für einen Ticker nichts
+    (typisch: HTTP 429 beim Neuaufbau nach einem Server-Neustart), wird dieser Ticker
+    einzeln erneut abgefragt – sonst fehlte z. B. SHY und das Risk-Off-Bein wäre falsch."""
+    import time
+
     import yfinance as yf  # erst hier importieren -> Tests laufen ohne Netz
 
     kw = dict(auto_adjust=True, progress=False)
-    raw = (yf.download(tickers, period=period, **kw) if period
-           else yf.download(tickers, start=start, end=end, **kw))["Close"]
-    raw.index = pd.to_datetime(raw.index).tz_localize(None)
+
+    def fetch(tk):
+        try:
+            got = (yf.download(tk, period=period, **kw) if period
+                   else yf.download(tk, start=start, end=end, **kw))
+        except Exception as exc:                          # Netz, Yahoo-Störung
+            warnings.warn(f"Yahoo-Abruf {tk} fehlgeschlagen: {exc}", stacklevel=3)
+            return pd.DataFrame()
+        if got is None or got.empty or "Close" not in got:
+            return pd.DataFrame()
+        close = got["Close"]
+        if isinstance(close, pd.Series):
+            close = close.to_frame(tk if isinstance(tk, str) else tk[0])
+        close.index = pd.to_datetime(close.index).tz_localize(None)
+        return close
+
+    raw = fetch(tickers)
+    for tk in tickers:
+        if tk in raw and raw[tk].notna().sum() >= 5:
+            continue
+        for wait in retry_wait:
+            time.sleep(wait)
+            one = fetch(tk)
+            if tk in one and one[tk].notna().sum() >= 5:
+                raw = one[[tk]] if raw.empty else raw.drop(columns=tk, errors="ignore").join(
+                    one[[tk]], how="outer")
+                break
+        else:
+            warnings.warn(f"Yahoo liefert keine Kurse für {tk}.", stacklevel=2)
     return raw
+
+
+def _fred_series(sid: str, start: str = "1999-01-01") -> pd.Series:
+    """Eine Tagesreihe von FRED (gemeinfrei); leer, wenn nicht ladbar."""
+    url = f"https://fred.stlouisfed.org/graph/fredgraph.csv?id={sid}&cosd={start}"
+    try:
+        df = pd.read_csv(url, index_col=0, parse_dates=True, na_values=".")
+    except Exception as exc:                              # kein Netz o. ä.
+        warnings.warn(f"FRED {sid} nicht geladen: {exc}", stacklevel=2)
+        return pd.Series(dtype=float)
+    return pd.to_numeric(df.iloc[:, 0], errors="coerce").dropna()
+
+
+def coverage_problems(px: pd.DataFrame) -> list[str]:
+    """Spalten, die für die Rechnung unvollständig sind (leer = alles in Ordnung).
+
+    SHY notiert ab 30.07.2002; ab dann muss es lückenlos Kurse geben. Für ^IRX
+    reicht eine weitgehend vollständige Reihe (einzelne Feiertagslücken werden
+    fortgeschrieben)."""
+    out = []
+    if px.empty or px.get("risk_on", pd.Series(dtype=float)).notna().sum() < 20:
+        return ["risk_on"]
+    days = px.index[px["risk_on"].notna()]
+    shy_days = days[days >= "2002-08-01"]
+    if len(shy_days) and px.get("risk_off", pd.Series(dtype=float)).reindex(shy_days).notna().mean() < 0.99:
+        out.append("risk_off")
+    if px.get("tbill_yield", pd.Series(dtype=float)).reindex(days).notna().mean() < 0.95:
+        out.append("tbill_yield")
+    return out
 
 
 def _completed_sessions(px: pd.DataFrame, now: pd.Timestamp | None = None) -> pd.DataFrame:
@@ -128,12 +191,30 @@ def load_prices(
     if px is None:
         raw = _download([risk_on, risk_off, TBILL], start=start, end=end)
         px = raw.rename(columns={risk_on: "risk_on", risk_off: "risk_off", TBILL: "tbill_yield"})
+        for col in COLUMNS:
+            if col not in px:
+                px[col] = float("nan")
         px = _completed_sessions(px)
-        if px.get("risk_on", pd.Series(dtype=float)).notna().sum() < 20:
+        if "tbill_yield" in coverage_problems(px):
+            # ^IRX fehlt: dieselbe Größe (3-Monats-T-Bill) von FRED nachtragen
+            dtb3 = _fred_series("DTB3", start=start)
+            if len(dtb3):
+                px["tbill_yield"] = px["tbill_yield"].fillna(
+                    dtb3.reindex(dtb3.index.union(px.index)).ffill().reindex(px.index))
+        problems = coverage_problems(px)
+        if "risk_on" in problems:
             # nie einen leeren oder unvollständigen Download als Cache speichern
             raise RuntimeError("Price download from Yahoo Finance returned no usable data; "
                                "the cache was not written. Check the network and retry.")
-        _write_atomic(px, cache)
+        if "risk_off" in problems:
+            # SHY fehlt trotz Wiederholung: Constant-Maturity-Proxy 1-3 J. von FRED laden,
+            # damit das Risk-Off-Bein nicht auf T-Bills (oder 0 %) zurückfällt
+            load_fred_yields(refresh=True)
+        if problems:
+            warnings.warn(f"Kursdaten unvollständig ({', '.join(problems)}); Cache nicht "
+                          "geschrieben, beim nächsten Start neuer Versuch.", stacklevel=2)
+        else:
+            _write_atomic(px, cache)
     elif refresh:
         try:
             raw = _download([risk_on, risk_off, TBILL], period="1mo")
