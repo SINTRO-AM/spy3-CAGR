@@ -261,7 +261,7 @@ def test_treasury_index_gaps_are_carried_forward():
     idx = pd.bdate_range("2001-01-01", periods=5)
     px = pd.DataFrame({"risk_on": 100.0, "risk_off": np.nan}, index=idx)
     tr = pd.Series([100, 101, 103], index=[idx[0], idx[1], idx[3]])   # Tag 3 fehlt
-    r = prepare_returns(px, treasury=tr)
+    r = prepare_returns(px, treasury=tr, tbill_reference=pd.Series(dtype=float))
     assert r.risk_off.tolist() == pytest.approx([0.01, 0.0, 103 / 101 - 1, 0.0])
 
 
@@ -270,7 +270,7 @@ def test_treasury_series_ends_with_the_data():
     idx = pd.bdate_range("2001-01-01", periods=6)
     px = pd.DataFrame({"risk_on": 100.0, "risk_off": np.nan}, index=idx)
     tr = pd.Series([100, 101, 102], index=idx[:3])
-    r = prepare_returns(px, treasury=tr)
+    r = prepare_returns(px, treasury=tr, tbill_reference=pd.Series(dtype=float))
     assert r.treasury.notna().tolist() == [True, True, False, False, False]
     assert r.risk_off_source.tolist() == ["LUATTRUU", "LUATTRUU", "none", "none", "none"]
 
@@ -498,3 +498,34 @@ def test_xlsx_analysis_sheet(tmp_path):
     assert ws.cell(r2016, 16).value == pytest.approx((1 + net).prod() - 1 - spy)   # Difference
     formulas = openpyxl.load_workbook(f)["Analysis"]
     assert formulas.cell(r2016, 14).value.startswith("=EXP(SUMPRODUCT(LN(1+")
+
+
+def test_tbill_reference_fills_missing_irx():
+    """Fehlt ^IRX ganz (Yahoo-Limit beim Cache-Neuaufbau), greifen vor SHY die
+    mitgelieferten T-Bill-Renditen – nicht 0 %."""
+    from spy3.data import load_tbill_reference, prepare_returns
+    ref = load_tbill_reference()
+    assert ref.index.min() <= pd.Timestamp("2000-01-03")
+    assert ref.index.max() >= pd.Timestamp("2002-08-01")
+    idx = pd.bdate_range("2000-01-03", "2002-08-02")
+    px = pd.DataFrame({"risk_on": 100.0, "risk_off": np.nan}, index=idx)
+    px.loc[px.index >= "2002-07-30", "risk_off"] = 80.0
+    r = prepare_returns(px, treasury=pd.Series(dtype=float), proxy=pd.Series(dtype=float))
+    pre = r[r.index < "2002-07-30"]
+    assert (pre.risk_off_source == "T-Bill").all()
+    assert (pre.risk_off > 0).all()
+    y0 = ref.loc[:"2000-01-03"].iloc[-1]                 # Rendite vom Vortag
+    assert r.risk_off.iloc[0] == pytest.approx((1 + y0 / 100) ** (1 / 252) - 1)
+
+
+def test_tbill_reference_not_carried_beyond_its_end():
+    from spy3.data import prepare_returns
+    idx = pd.bdate_range("2002-12-27", periods=6)
+    px = pd.DataFrame({"risk_on": 100.0, "risk_off": np.nan}, index=idx)
+    ref = pd.Series([1.2, 1.2], index=pd.to_datetime(["2002-12-30", "2002-12-31"]))
+    r = prepare_returns(px, treasury=pd.Series(dtype=float), proxy=pd.Series(dtype=float),
+                        tbill_reference=ref)
+    # Die T-Bill-Rendite eines Tages nutzt den Satz vom Vortag: Am 30.12. fehlt er noch,
+    # ab 02.01.2003 liegt der Vortag hinter dem Ende der Referenz.
+    assert r.index[0] == pd.Timestamp("2002-12-30")
+    assert r.risk_off_source.tolist() == ["none", "T-Bill", "T-Bill", "none", "none"]
